@@ -517,6 +517,220 @@ fn short_subcommand_aliases_work() {
     assert!(epoch(root, &["co", "alt"]).status.success());
     assert!(stdout_str(&epoch(root, &["s"])).contains("Branch: alt"));
 
-    assert!(epoch(root, &["u"]).status.success());
+    assert!(epoch(root, &["u", "--step"]).status.success());
     assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "next\n");
+
+    assert!(epoch(root, &["u"]).status.success());
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "base\n");
+}
+
+#[test]
+fn smart_undo_vs_strict_step_and_log_changes() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    fs::write(root.join("file.txt"), "v0\n").unwrap();
+
+    assert!(epoch(root, &["init"]).status.success());
+    assert!(epoch(root, &["run", "--shell", "--", "echo v1 > file.txt"])
+        .status
+        .success());
+    assert!(epoch(root, &["run", "--shell", "--", "echo readonly-cmd"])
+        .status
+        .success());
+    assert!(epoch(root, &["checkpoint", "-m", "empty-chk"])
+        .status
+        .success());
+
+    // `log --changes` / `-c` shows only steps with file changes (#1), omitting #0, #2, #3
+    let log_changes = epoch(root, &["log", "--changes"]);
+    assert!(log_changes.status.success());
+    let lc_text = stdout_str(&log_changes);
+    assert!(lc_text.contains("#1"));
+    assert!(!lc_text.contains("#2"));
+    assert!(!lc_text.contains("#3"));
+    assert!(!lc_text.contains("#0"));
+
+    let log_short = epoch(root, &["log", "-c"]);
+    assert!(log_short.status.success());
+    assert_eq!(stdout_str(&log_short), lc_text);
+
+    // `undo --dry-run` previews skipping #3 and #2 to undo #1
+    let dry = epoch(root, &["undo", "--dry-run"]);
+    assert!(dry.status.success());
+    let dry_text = stdout_str(&dry);
+    assert!(dry_text.contains("#1"));
+    assert!(dry_text.contains("(skipped 2 read-only step(s))"));
+    assert_eq!(fs::read_to_string(root.join("file.txt")).unwrap(), "v1\n");
+
+    // `undo --step` strictly undoes only HEAD (#3) without skipping
+    let strict = epoch(root, &["undo", "--step"]);
+    assert!(strict.status.success());
+    let strict_text = stdout_str(&strict);
+    assert!(strict_text.contains("Undid step #3"));
+    assert!(!strict_text.contains("skipped"));
+    assert_eq!(fs::read_to_string(root.join("file.txt")).unwrap(), "v1\n");
+
+    // Smart `undo` skips #2 and undoes #1, restoring `v0\n`
+    let smart = epoch(root, &["undo"]);
+    assert!(smart.status.success());
+    let smart_text = stdout_str(&smart);
+    assert!(smart_text.contains("Undid step #1"));
+    assert!(smart_text.contains("(skipped 1 read-only step(s))"));
+    assert_eq!(fs::read_to_string(root.join("file.txt")).unwrap(), "v0\n");
+}
+
+#[test]
+fn shell_active_guard_prevents_double_wrapping() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+
+    // `epoch shell` with EPOCH_ACTIVE=1 exits 0 with friendly notice and does not init .epoch/
+    let sub_out = Command::new(env!("CARGO_BIN_EXE_epoch"))
+        .current_dir(root)
+        .env("NO_COLOR", "1")
+        .env("EPOCH_ACTIVE", "1")
+        .arg("shell")
+        .output()
+        .expect("failed to execute epoch shell");
+    assert!(sub_out.status.success());
+    let combined = format!("{}{}", stdout_str(&sub_out), stderr_str(&sub_out));
+    assert!(combined.contains("EPOCH_ACTIVE=1"));
+    assert!(!root.join(".epoch").exists());
+
+    // Bare `epoch` (no subcommand) with EPOCH_ACTIVE=1 also triggers the guard cleanly
+    let bare_out = Command::new(env!("CARGO_BIN_EXE_epoch"))
+        .current_dir(root)
+        .env("NO_COLOR", "1")
+        .env("EPOCH_ACTIVE", "1")
+        .output()
+        .expect("failed to execute bare epoch");
+    assert!(bare_out.status.success());
+    let bare_combined = format!("{}{}", stdout_str(&bare_out), stderr_str(&bare_out));
+    assert!(bare_combined.contains("EPOCH_ACTIVE=1"));
+    assert!(!root.join(".epoch").exists());
+}
+
+#[test]
+fn log_and_show_render_interactive_tui_badges() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+
+    let (mut store, _) = epoch_cli::EpochStore::init(root).unwrap();
+    let pre = store.begin_hook_step().unwrap();
+    store
+        .finish_hook_step(
+            "vim README.md".to_string(),
+            root.to_path_buf(),
+            pre,
+            0,
+            42,
+            String::new(),
+            false,
+            true,
+        )
+        .unwrap();
+
+    let log_out = epoch(root, &["log"]);
+    assert!(log_out.status.success());
+    assert!(stdout_str(&log_out).contains("[TUI]"));
+
+    let show_out = epoch(root, &["show", "#1"]);
+    assert!(show_out.status.success());
+    let show_text = stdout_str(&show_out);
+    assert!(show_text.contains("[TUI]"));
+    assert!(show_text.contains("(interactive TUI session — output omitted)"));
+}
+
+#[cfg(unix)]
+#[test]
+fn hook_cli_communicates_over_unix_socket_and_requires_epoch_sock() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Mutex};
+
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+
+    // Without EPOCH_SOCK, __hook fails cleanly
+    let missing_sock = Command::new(env!("CARGO_BIN_EXE_epoch"))
+        .current_dir(root)
+        .env("NO_COLOR", "1")
+        .env_remove("EPOCH_SOCK")
+        .args(["__hook", "sync"])
+        .output()
+        .expect("failed to run __hook sync");
+    assert!(!missing_sock.status.success());
+    assert!(stderr_str(&missing_sock).contains("EPOCH_SOCK"));
+
+    let sock_path = root.join("hook.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let received: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let received_srv = Arc::clone(&received);
+
+    let srv = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            received_srv.lock().unwrap().push(parsed);
+            stream
+                .write_all(b"{\"ok\":true,\"branch\":\"feat-x\",\"error\":null}\n")
+                .unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    let pre = Command::new(env!("CARGO_BIN_EXE_epoch"))
+        .current_dir(root)
+        .env("NO_COLOR", "1")
+        .env("EPOCH_SOCK", &sock_path)
+        .args([
+            "__hook",
+            "pre",
+            "--cmd",
+            "-hyphen-cmd --flag",
+            "--cwd",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run __hook pre");
+    assert!(pre.status.success(), "pre failed: {}", stderr_str(&pre));
+
+    let post = Command::new(env!("CARGO_BIN_EXE_epoch"))
+        .current_dir(root)
+        .env("NO_COLOR", "1")
+        .env("EPOCH_SOCK", &sock_path)
+        .args([
+            "__hook",
+            "post",
+            "--exit-code",
+            "0",
+            "--cwd",
+            root.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run __hook post");
+    assert!(post.status.success(), "post failed: {}", stderr_str(&post));
+    assert_eq!(stdout_str(&post).trim(), "feat-x");
+
+    let sync = Command::new(env!("CARGO_BIN_EXE_epoch"))
+        .current_dir(root)
+        .env("NO_COLOR", "1")
+        .env("EPOCH_SOCK", &sock_path)
+        .args(["__hook", "sync"])
+        .output()
+        .expect("run __hook sync");
+    assert!(sync.status.success(), "sync failed: {}", stderr_str(&sync));
+    assert_eq!(stdout_str(&sync).trim(), "feat-x");
+
+    srv.join().unwrap();
+
+    let reqs = received.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[0]["op"], "pre");
+    assert_eq!(reqs[0]["cmd"], "-hyphen-cmd --flag");
+    assert_eq!(reqs[1]["op"], "post");
+    assert_eq!(reqs[1]["exit_code"], 0);
+    assert_eq!(reqs[2]["op"], "sync");
 }

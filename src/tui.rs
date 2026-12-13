@@ -1,5 +1,7 @@
-use std::io::{self, Stdout};
-use std::time::Duration;
+use std::fs;
+use std::io::{self, IsTerminal, Stdout};
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
@@ -77,6 +79,7 @@ pub struct TuiApp {
     pub detail_line_count: usize,
     pub detail_viewport_height: u16,
     pub show_all: bool,
+    pub changes_only: bool,
     pub search_query: String,
     pub mode: InputMode,
     pub branches: Vec<(String, Option<u64>, bool)>,
@@ -99,6 +102,7 @@ impl TuiApp {
             detail_line_count: 0,
             detail_viewport_height: 0,
             show_all: false,
+            changes_only: false,
             search_query: String::new(),
             mode: InputMode::Normal,
             branches: Vec::new(),
@@ -128,7 +132,7 @@ impl TuiApp {
         } else {
             Some(self.search_query.as_str())
         };
-        self.steps = store.log(None, self.show_all, None, grep)?;
+        self.steps = store.log(None, self.show_all, None, grep, self.changes_only)?;
 
         if self.steps.is_empty() {
             self.selected_index = 0;
@@ -146,6 +150,52 @@ impl TuiApp {
         if new_selected_id != prev_selected_id {
             self.detail_scroll = 0;
         }
+        self.cached_diff_step_id = None;
+        self.ensure_diff_loaded(store);
+        Ok(())
+    }
+
+    pub fn reload_preserving_view(&mut self, store: &EpochStore) -> Result<()> {
+        let was_at_top = self.selected_index == 0;
+        let prev_selected_id = self.selected_step().map(|s| s.id);
+        let prev_scroll = self.detail_scroll;
+
+        let state = store.state()?;
+        self.active_branch = state.active_branch.clone();
+        self.head_step = state.branches.get(&state.active_branch).copied().flatten();
+        self.branches = store.list_branches()?;
+
+        let grep = if self.search_query.is_empty() {
+            None
+        } else {
+            Some(self.search_query.as_str())
+        };
+        self.steps = store.log(None, self.show_all, None, grep, self.changes_only)?;
+
+        if self.steps.is_empty() {
+            self.selected_index = 0;
+            self.detail_scroll = 0;
+        } else if was_at_top {
+            self.selected_index = 0;
+            let new_selected_id = self.selected_step().map(|s| s.id);
+            self.detail_scroll = if new_selected_id == prev_selected_id {
+                prev_scroll
+            } else {
+                0
+            };
+        } else if let Some(prev_id) = prev_selected_id {
+            if let Some(idx) = self.steps.iter().position(|s| s.id == prev_id) {
+                self.selected_index = idx;
+                self.detail_scroll = prev_scroll;
+            } else {
+                self.selected_index = 0;
+                self.detail_scroll = 0;
+            }
+        } else {
+            self.selected_index = 0;
+            self.detail_scroll = 0;
+        }
+
         self.cached_diff_step_id = None;
         self.ensure_diff_loaded(store);
         Ok(())
@@ -314,6 +364,15 @@ impl TuiApp {
                     "Showing all branches".to_string()
                 } else {
                     format!("Showing branch '{}'", self.active_branch)
+                });
+            }
+            KeyCode::Char('c') => {
+                self.changes_only = !self.changes_only;
+                self.reload_steps(store)?;
+                self.status_message = Some(if self.changes_only {
+                    "Showing only steps with file changes".to_string()
+                } else {
+                    "Showing all steps".to_string()
                 });
             }
             KeyCode::Char('/') => {
@@ -533,6 +592,16 @@ impl TuiApp {
             ),
         ];
 
+        if self.changes_only {
+            spans.push(Span::raw("  |  "));
+            spans.push(Span::styled(
+                "[changes]",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+
         if !self.search_query.is_empty() || self.mode == InputMode::Search {
             spans.push(Span::raw("  |  Search: "));
             spans.push(Span::styled(
@@ -549,17 +618,24 @@ impl TuiApp {
     }
 
     fn render_step_list(&self, frame: &mut Frame, area: Rect) {
+        let changes_badge = if self.changes_only { " [changes]" } else { "" };
         let title = if self.show_all {
-            format!(" Steps ({}) [all] ", self.steps.len())
+            format!(" Steps ({}) [all]{changes_badge} ", self.steps.len())
         } else {
-            format!(" Steps ({}) [{}] ", self.steps.len(), self.active_branch)
+            format!(
+                " Steps ({}) [{}]{changes_badge} ",
+                self.steps.len(),
+                self.active_branch
+            )
         };
 
         if self.steps.is_empty() {
-            let empty_msg = if self.search_query.is_empty() {
-                "No steps recorded."
-            } else {
+            let empty_msg = if !self.search_query.is_empty() {
                 "No steps match search query."
+            } else if self.changes_only {
+                "No steps with file changes."
+            } else {
+                "No steps recorded."
             };
             let empty = Paragraph::new(empty_msg)
                 .style(Style::default().fg(Color::DarkGray))
@@ -591,6 +667,15 @@ impl TuiApp {
                             .add_modifier(Modifier::BOLD),
                     ),
                 ];
+
+                if step.interactive_tui {
+                    line1_spans.push(Span::styled(
+                        " [TUI]",
+                        Style::default()
+                            .fg(Color::LightCyan)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
 
                 if is_head {
                     line1_spans.push(Span::styled(
@@ -741,7 +826,7 @@ impl TuiApp {
         };
 
         let line2 = Line::from(vec![Span::styled(
-            "j/k: step  Ctrl-d/u,PgDn/Up,J/K: scroll  Tab/1/2: tab  a: all  /: search  b: branch  r: rewind  q: quit",
+            "j/k: step  Ctrl-d/u,PgDn/Up,J/K: scroll  Tab/1/2: tab  a: all  c:changes  /: search  b: branch  r: rewind  q: quit",
             Style::default().fg(Color::Gray),
         )]);
 
@@ -830,8 +915,19 @@ impl TuiApp {
 }
 
 pub fn run_tui(store: &mut EpochStore) -> Result<()> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(EpochError::Other(
+            "`epoch ui` requires an interactive terminal (TTY)".to_string(),
+        ));
+    }
+
     let mut app = TuiApp::new(store)?;
     let mut guard = TerminalGuard::enter()?;
+
+    let state_path = store.epoch_dir().join("state.json");
+    let mut last_state_stamp = state_file_stamp(&state_path)?;
+    let mut last_poll = Instant::now();
+    let poll_interval = Duration::from_millis(300);
 
     while !app.should_quit {
         {
@@ -839,14 +935,32 @@ pub fn run_tui(store: &mut EpochStore) -> Result<()> {
             terminal.draw(|frame| app.render(frame))?;
         }
 
-        if event::poll(Duration::from_millis(200))? {
+        let timeout = poll_interval.saturating_sub(last_poll.elapsed());
+        if event::poll(timeout)? {
             if let Event::Key(key) = event::read()? {
                 app.handle_key_event(key, store)?;
+            }
+        }
+
+        if last_poll.elapsed() >= poll_interval {
+            last_poll = Instant::now();
+            if let Ok(current_stamp) = state_file_stamp(&state_path) {
+                if current_stamp != last_state_stamp {
+                    last_state_stamp = current_stamp;
+                    if let Err(err) = app.reload_preserving_view(store) {
+                        app.status_message = Some(format!("Auto-refresh failed: {err}"));
+                    }
+                }
             }
         }
     }
 
     Ok(())
+}
+
+fn state_file_stamp(path: &Path) -> Result<(SystemTime, u64)> {
+    let meta = fs::metadata(path)?;
+    Ok((meta.modified()?, meta.len()))
 }
 
 fn step_badge(step: &Step) -> (String, Color) {
@@ -945,50 +1059,58 @@ fn build_output_lines(step: &Step) -> Vec<Line<'static>> {
         ),
     ));
 
-    lines.push(Line::from(""));
-    let stdout_title = if step.stdout_truncated {
-        "--- stdout [truncated] ---"
-    } else {
-        "--- stdout ---"
-    };
-    lines.push(Line::from(Span::styled(
-        stdout_title,
-        Style::default()
-            .fg(Color::Green)
-            .add_modifier(Modifier::BOLD),
-    )));
-    if step.stdout.is_empty() {
+    if step.interactive_tui && step.stdout.is_empty() && step.stderr.is_empty() {
+        lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "(empty)",
+            "(interactive TUI session — screen redraws omitted; press Tab for file diffs)",
             Style::default().fg(Color::DarkGray),
         )));
     } else {
-        for l in step.stdout.lines() {
-            lines.push(Line::from(l.to_string()));
-        }
-    }
-
-    lines.push(Line::from(""));
-    let stderr_title = if step.stderr_truncated {
-        "--- stderr [truncated] ---"
-    } else {
-        "--- stderr ---"
-    };
-    lines.push(Line::from(Span::styled(
-        stderr_title,
-        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-    )));
-    if step.stderr.is_empty() {
+        lines.push(Line::from(""));
+        let stdout_title = if step.stdout_truncated {
+            "--- stdout [truncated] ---"
+        } else {
+            "--- stdout ---"
+        };
         lines.push(Line::from(Span::styled(
-            "(empty)",
-            Style::default().fg(Color::DarkGray),
+            stdout_title,
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
         )));
-    } else {
-        for l in step.stderr.lines() {
+        if step.stdout.is_empty() {
             lines.push(Line::from(Span::styled(
-                l.to_string(),
-                Style::default().fg(Color::Red),
+                "(empty)",
+                Style::default().fg(Color::DarkGray),
             )));
+        } else {
+            for l in step.stdout.lines() {
+                lines.push(Line::from(l.to_string()));
+            }
+        }
+
+        lines.push(Line::from(""));
+        let stderr_title = if step.stderr_truncated {
+            "--- stderr [truncated] ---"
+        } else {
+            "--- stderr ---"
+        };
+        lines.push(Line::from(Span::styled(
+            stderr_title,
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )));
+        if step.stderr.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "(empty)",
+                Style::default().fg(Color::DarkGray),
+            )));
+        } else {
+            for l in step.stderr.lines() {
+                lines.push(Line::from(Span::styled(
+                    l.to_string(),
+                    Style::default().fg(Color::Red),
+                )));
+            }
         }
     }
 
@@ -1440,5 +1562,211 @@ mod tests {
         terminal.draw(|f| app.render(f)).expect("draw rewind modal");
         let rewind_text = buffer_text(&terminal);
         assert!(rewind_text.contains("Rewind workspace to #1? [y/N]"));
+    }
+
+    #[test]
+    fn changes_only_toggle_filters_steps_and_renders_badges() {
+        let (temp, mut store) = setup_test_store();
+        // Add a read-only step with no file changes.
+        store
+            .run_command(
+                vec!["echo readonly_check".to_string()],
+                true,
+                temp.path(),
+                Some("noop-tag".to_string()),
+                false,
+            )
+            .expect("noop step");
+
+        let mut app = TuiApp::new(&store).expect("app");
+        assert!(!app.changes_only);
+        assert_eq!(app.steps.len(), 5);
+        assert!(app
+            .steps
+            .iter()
+            .any(|s| s.tag.as_deref() == Some("noop-tag")));
+
+        // Toggle 'c' to filter to steps with file changes only.
+        app.handle_key_event(key(KeyCode::Char('c')), &mut store)
+            .unwrap();
+        assert!(app.changes_only);
+        assert!(app.steps.iter().all(|s| !s.diff.is_empty()));
+        assert_eq!(
+            app.steps.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+
+        let backend = TestBackend::new(130, 32);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|f| app.render(f)).expect("draw changes_only");
+        let rendered = buffer_text(&terminal);
+        assert!(rendered.contains("[changes]"));
+        assert!(rendered.contains("c:changes"));
+
+        // Toggle 'c' again to restore all steps.
+        app.handle_key_event(key(KeyCode::Char('c')), &mut store)
+            .unwrap();
+        assert!(!app.changes_only);
+        assert_eq!(app.steps.len(), 5);
+        terminal.draw(|f| app.render(f)).expect("draw normal");
+        let rendered_off = buffer_text(&terminal);
+        assert!(!rendered_off.contains("[changes]"));
+        assert!(rendered_off.contains("c:changes"));
+    }
+
+    #[test]
+    fn reload_preserving_view_follows_index_zero_or_preserves_older_selection_and_scroll() {
+        let temp = TempDir::new().expect("tempdir");
+        fs::write(temp.path().join("app.txt"), "v0\n").expect("write");
+        let (mut store, _) = EpochStore::init(temp.path()).expect("init");
+
+        // Step 1 with multi-line output so detail_scroll > 0 is meaningful.
+        store
+            .run_command(
+                vec!["seq 1 40 && echo v1 > app.txt".to_string()],
+                true,
+                temp.path(),
+                None,
+                false,
+            )
+            .expect("step 1");
+        // Step 2
+        store
+            .run_command(
+                vec!["seq 1 40 && echo v2 > app.txt".to_string()],
+                true,
+                temp.path(),
+                None,
+                false,
+            )
+            .expect("step 2");
+
+        let mut app = TuiApp::new(&store).expect("app");
+        let backend = TestBackend::new(110, 24);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|f| app.render(f)).expect("initial draw");
+
+        // Case 1: user is at index 0 (step #2), scrolls, and a new step #3 arrives -> follows index 0.
+        assert_eq!(app.selected_index, 0);
+        assert_eq!(app.selected_step().unwrap().id, 2);
+        app.handle_key_event(key(KeyCode::Char('J')), &mut store)
+            .unwrap();
+        app.handle_key_event(key(KeyCode::Char('J')), &mut store)
+            .unwrap();
+        assert_eq!(app.detail_scroll, 2);
+
+        store
+            .run_command(
+                vec!["echo v3 > app.txt".to_string()],
+                true,
+                temp.path(),
+                None,
+                false,
+            )
+            .expect("step 3");
+        app.reload_preserving_view(&store).expect("reload");
+        assert_eq!(app.selected_index, 0);
+        assert_eq!(app.selected_step().unwrap().id, 3);
+        assert_eq!(app.detail_scroll, 0);
+        assert_eq!(app.head_step, Some(3));
+
+        // Case 2: user stays at index 0 (step #3), scrolls, and state.json updates on another branch ->
+        // index 0 step id is unchanged, so detail_scroll is preserved.
+        app.handle_key_event(key(KeyCode::Char('J')), &mut store)
+            .unwrap();
+        assert_eq!(app.detail_scroll, 1);
+        store
+            .create_branch("side", None, false)
+            .expect("create inactive branch");
+        app.reload_preserving_view(&store).expect("reload");
+        assert_eq!(app.selected_index, 0);
+        assert_eq!(app.selected_step().unwrap().id, 3);
+        assert_eq!(app.detail_scroll, 1);
+
+        // Case 3: user selects older step #1 (index > 0), scrolls to 4, and step #4 arrives ->
+        // selection stays on step #1 and detail_scroll stays 4.
+        while app.selected_step().unwrap().id != 1 {
+            app.handle_key_event(key(KeyCode::Char('j')), &mut store)
+                .unwrap();
+        }
+        assert!(app.selected_index > 0);
+        for _ in 0..4 {
+            app.handle_key_event(key(KeyCode::Char('J')), &mut store)
+                .unwrap();
+        }
+        assert_eq!(app.detail_scroll, 4);
+
+        store
+            .run_command(
+                vec!["echo v4 > app.txt".to_string()],
+                true,
+                temp.path(),
+                None,
+                false,
+            )
+            .expect("step 4");
+        app.reload_preserving_view(&store).expect("reload");
+        assert_eq!(app.selected_step().unwrap().id, 1);
+        assert_eq!(app.selected_index, 3);
+        assert_eq!(app.detail_scroll, 4);
+        assert_eq!(app.head_step, Some(4));
+    }
+
+    #[test]
+    fn interactive_tui_step_renders_badge_and_muted_output_notice() {
+        let temp = TempDir::new().expect("tempdir");
+        fs::write(temp.path().join("notes.txt"), "before\n").expect("write");
+        let (mut store, _) = EpochStore::init(temp.path()).expect("init");
+
+        let pre_snap = store.begin_hook_step().expect("begin hook");
+        fs::write(temp.path().join("notes.txt"), "after\n").expect("edit");
+        let tui_step = store
+            .finish_hook_step(
+                "vim notes.txt".to_string(),
+                temp.path().to_path_buf(),
+                pre_snap,
+                0,
+                1500,
+                String::new(),
+                false,
+                true,
+            )
+            .expect("finish tui hook step");
+        assert!(tui_step.interactive_tui);
+
+        let mut app = TuiApp::new(&store).expect("app");
+        assert_eq!(app.selected_step().unwrap().id, tui_step.id);
+
+        let backend = TestBackend::new(140, 32);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        terminal.draw(|f| app.render(f)).expect("draw tui step");
+
+        let rendered = buffer_text(&terminal);
+        assert!(rendered.contains("[TUI]"));
+        assert!(rendered.contains(
+            "(interactive TUI session — screen redraws omitted; press Tab for file diffs)"
+        ));
+
+        let output_lines = build_output_lines(&tui_step);
+        let notice_line = output_lines
+            .iter()
+            .find(|l| {
+                l.spans
+                    .iter()
+                    .any(|s| s.content.contains("interactive TUI session"))
+            })
+            .expect("notice line");
+        assert_eq!(notice_line.spans[0].style.fg, Some(Color::DarkGray));
+
+        // Non-empty stdout should still render stdout normally even if interactive_tui is true.
+        let mut with_output = tui_step.clone();
+        with_output.stdout = "some output\n".to_string();
+        let lines_with_output = build_output_lines(&with_output);
+        let joined: Vec<String> = lines_with_output
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(joined.iter().any(|l| l == "some output"));
+        assert!(!joined.iter().any(|l| l.contains("screen redraws omitted")));
     }
 }

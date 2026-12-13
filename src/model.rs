@@ -156,6 +156,8 @@ pub struct Step {
     pub diff: DiffSummary,
     pub tag: Option<String>,
     pub note: Option<String>,
+    #[serde(default)]
+    pub interactive_tui: bool,
 }
 
 #[cfg(test)]
@@ -256,6 +258,7 @@ mod tests {
             diff: DiffSummary::default(),
             tag: Some("v1".to_string()),
             note: None,
+            interactive_tui: false,
         };
         let step_json = serde_json::to_string(&step).unwrap();
         assert_eq!(serde_json::from_str::<Step>(&step_json).unwrap(), step);

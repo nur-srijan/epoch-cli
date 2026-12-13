@@ -42,6 +42,7 @@ pub struct UndoOutcome {
     pub safety_checkpoint_id: Option<u64>,
     pub applied_diff: DiffSummary,
     pub dry_run: bool,
+    pub skipped_steps: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +111,7 @@ impl EpochStore {
             diff: DiffSummary::default(),
             tag: None,
             note: Some("Initialized Epoch".to_string()),
+            interactive_tui: false,
         };
 
         let mut state = RepoState::new();
@@ -336,6 +338,90 @@ impl EpochStore {
             diff,
             tag,
             note: None,
+            interactive_tui: run_res.interactive_tui,
+        };
+
+        self.save_step(&step)?;
+        state.branches.insert(state.active_branch.clone(), Some(id));
+        state.next_step_id = id + 1;
+        self.save_state(&state)?;
+
+        Ok(step)
+    }
+
+    pub fn begin_hook_step(&self) -> Result<String> {
+        let state = self.state()?;
+        let snap_store = self.snapshot_store(&state);
+        if let Some(head_id) = state.branches.get(&state.active_branch).copied().flatten() {
+            let head_step = self.load_step(head_id)?;
+            let head_snap = snap_store.load_snapshot(&head_step.post_snapshot)?;
+            let live_snap = snap_store.scan_workspace()?;
+            if snap_store
+                .diff_snapshots(&head_snap, &live_snap)?
+                .is_empty()
+            {
+                return Ok(head_step.post_snapshot);
+            }
+        }
+
+        let ts = Utc::now()
+            .timestamp_nanos_opt()
+            .unwrap_or_else(|| Utc::now().timestamp_micros() * 1000);
+        let pre_id = format!("hook-pre-{}-{ts}", state.next_step_id);
+        snap_store.capture(&pre_id)?;
+        Ok(pre_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_hook_step(
+        &mut self,
+        command: String,
+        cwd: PathBuf,
+        pre_snapshot: String,
+        exit_code: i32,
+        duration_ms: u64,
+        output: String,
+        output_truncated: bool,
+        interactive_tui: bool,
+    ) -> Result<Step> {
+        let mut state = self.state()?;
+        let id = state.next_step_id;
+        let parent_id = state.branches.get(&state.active_branch).copied().flatten();
+        let snap_store = self.snapshot_store(&state);
+
+        let pre_snap = snap_store.load_snapshot(&pre_snapshot)?;
+        let live_snap = snap_store.scan_workspace()?;
+        let live_diff = snap_store.diff_snapshots(&pre_snap, &live_snap)?;
+
+        let (post_snapshot, diff) = if live_diff.is_empty() {
+            (pre_snapshot.clone(), DiffSummary::default())
+        } else {
+            let post_id = format!("step-{id}-post");
+            let post_snap = snap_store.capture(&post_id)?;
+            let diff = snap_store.diff_snapshots(&pre_snap, &post_snap)?;
+            (post_id, diff)
+        };
+
+        let step = Step {
+            id,
+            parent_id,
+            branch: state.active_branch.clone(),
+            kind: StepKind::Run,
+            command: Some(command),
+            cwd: cwd.to_string_lossy().into_owned(),
+            exit_code: Some(exit_code),
+            duration_ms,
+            created_at: Utc::now(),
+            stdout: output,
+            stderr: String::new(),
+            stdout_truncated: output_truncated,
+            stderr_truncated: false,
+            pre_snapshot,
+            post_snapshot,
+            diff,
+            tag: None,
+            note: None,
+            interactive_tui,
         };
 
         self.save_step(&step)?;
@@ -389,6 +475,7 @@ impl EpochStore {
             diff,
             tag,
             note: message,
+            interactive_tui: false,
         };
 
         self.save_step(&step)?;
@@ -459,6 +546,7 @@ impl EpochStore {
         all: bool,
         limit: Option<usize>,
         grep: Option<&str>,
+        changes_only: bool,
     ) -> Result<Vec<Step>> {
         let mut steps = if all {
             let mut all_steps = self.load_all_steps()?;
@@ -469,6 +557,10 @@ impl EpochStore {
             history.reverse();
             history
         };
+
+        if changes_only {
+            steps.retain(|step| !step.diff.is_empty());
+        }
 
         if let Some(query) = grep {
             let needle = query.to_lowercase();
@@ -521,17 +613,53 @@ impl EpochStore {
         snap_store.unified_diff(&pre, &post, path_filter)
     }
 
-    pub fn undo(&mut self, dry_run: bool, force: bool) -> Result<UndoOutcome> {
+    pub fn undo(&mut self, strict_step: bool, dry_run: bool, force: bool) -> Result<UndoOutcome> {
         let state = self.state()?;
         let Some(head_id) = state.branches.get(&state.active_branch).copied().flatten() else {
             return Err(EpochError::NothingToUndo);
         };
-        let head_step = self.load_step(head_id)?;
-        let Some(parent_id) = head_step.parent_id else {
+
+        let (target_step, skipped_steps) = if strict_step {
+            let head_step = self.load_step(head_id)?;
+            if head_step.parent_id.is_none() {
+                return Err(EpochError::NothingToUndo);
+            }
+            (head_step, 0usize)
+        } else {
+            let mut cursor = Some(head_id);
+            let mut skipped = 0usize;
+            let mut seen = HashSet::new();
+            let mut found = None;
+
+            while let Some(id) = cursor {
+                if !seen.insert(id) {
+                    return Err(EpochError::Other(format!(
+                        "cycle detected in branch '{}' at step #{id}",
+                        state.active_branch
+                    )));
+                }
+                let step = self.load_step(id)?;
+                if step.parent_id.is_none() {
+                    return Err(EpochError::NothingToUndo);
+                }
+                if !step.diff.is_empty() {
+                    found = Some(step);
+                    break;
+                }
+                skipped += 1;
+                cursor = step.parent_id;
+            }
+
+            let target = found.ok_or(EpochError::NothingToUndo)?;
+            (target, skipped)
+        };
+
+        let Some(parent_id) = target_step.parent_id else {
             return Err(EpochError::NothingToUndo);
         };
 
         let snap_store = self.snapshot_store(&state);
+        let head_step = self.load_step(head_id)?;
         let head_post_snap = snap_store.load_snapshot(&head_step.post_snapshot)?;
         let live_snap = snap_store.scan_workspace()?;
         let dirty = !snap_store
@@ -540,7 +668,10 @@ impl EpochStore {
 
         let safety_checkpoint_id = if dirty && !force && !dry_run {
             let cp = self.checkpoint(
-                Some(format!("Safety checkpoint before undoing step #{head_id}")),
+                Some(format!(
+                    "Safety checkpoint before undoing step #{}",
+                    target_step.id
+                )),
                 None,
                 StepKind::SafetyCheckpoint,
             )?;
@@ -549,7 +680,7 @@ impl EpochStore {
             None
         };
 
-        let target_snap = snap_store.load_snapshot(&head_step.pre_snapshot)?;
+        let target_snap = snap_store.load_snapshot(&target_step.pre_snapshot)?;
         let applied_diff = snap_store.restore(&target_snap, dry_run)?;
 
         if !dry_run {
@@ -561,11 +692,12 @@ impl EpochStore {
         }
 
         Ok(UndoOutcome {
-            undone_step_id: head_step.id,
+            undone_step_id: target_step.id,
             new_head_step_id: Some(parent_id),
             safety_checkpoint_id,
             applied_diff,
             dry_run,
+            skipped_steps,
         })
     }
 
@@ -1063,7 +1195,7 @@ mod tests {
 
         // Nothing to undo at step #0.
         assert!(matches!(
-            store.undo(false, false),
+            store.undo(false, false, false),
             Err(EpochError::NothingToUndo)
         ));
 
@@ -1085,10 +1217,11 @@ mod tests {
         assert!(!status_before.dirty_diff.is_empty());
 
         let outcome = store
-            .undo(false, false)
+            .undo(false, false, false)
             .expect("undo with safety checkpoint");
         assert_eq!(outcome.undone_step_id, 1);
         assert_eq!(outcome.new_head_step_id, Some(0));
+        assert_eq!(outcome.skipped_steps, 0);
         assert!(!outcome.dry_run);
         let cp_id = outcome
             .safety_checkpoint_id
@@ -1106,7 +1239,7 @@ mod tests {
         let cp_step = store.load_step(cp_id).expect("load safety checkpoint");
         assert_eq!(cp_step.kind, StepKind::SafetyCheckpoint);
 
-        let all_log = store.log(None, true, None, None).expect("all log");
+        let all_log = store.log(None, true, None, None, false).expect("all log");
         assert!(all_log.iter().any(|s| s.id == cp_id));
 
         store
@@ -1282,16 +1415,23 @@ mod tests {
 
         // log filtering via grep across command, note, tag, path
         let by_note = store
-            .log(None, false, None, Some("BETA"))
+            .log(None, false, None, Some("BETA"), false)
             .expect("grep note");
         assert_eq!(by_note.len(), 1);
         assert_eq!(by_note[0].id, 2);
 
         let by_path = store
-            .log(None, false, Some(1), Some("alpha.txt"))
+            .log(None, false, Some(1), Some("alpha.txt"), false)
             .expect("grep path");
         assert_eq!(by_path.len(), 1);
         assert_eq!(by_path[0].id, 1);
+
+        // changes_only skips steps with empty diffs (#0 init, #2 clean checkpoint)
+        let changes_only = store
+            .log(None, false, None, None, true)
+            .expect("changes_only log");
+        assert_eq!(changes_only.len(), 1);
+        assert_eq!(changes_only[0].id, 1);
 
         // Write an unreferenced blob into .epoch/objects/deadbeef...
         let snap_store = SnapshotStore::new(
@@ -1317,5 +1457,134 @@ mod tests {
         // Referenced blobs remain intact.
         let status = store.status().expect("status after gc");
         assert_eq!(status.blob_count, gc_res.remaining_blobs);
+    }
+
+    #[test]
+    fn smart_undo_skips_read_only_steps_while_strict_step_undoes_one() {
+        let (temp, mut store) = init_workspace();
+
+        // #1 modifies app.txt
+        store
+            .run_command(
+                vec!["echo mutated > app.txt".to_string()],
+                true,
+                temp.path(),
+                None,
+                false,
+            )
+            .expect("mutating step 1");
+        // #2 and #3 are read-only
+        store
+            .run_command(
+                vec!["cat app.txt".to_string()],
+                true,
+                temp.path(),
+                None,
+                false,
+            )
+            .expect("readonly step 2");
+        store
+            .run_command(vec!["ls".to_string()], true, temp.path(), None, false)
+            .expect("readonly step 3");
+
+        // strict_step == true undoes only #3 with skipped_steps == 0
+        let strict = store.undo(true, false, false).expect("strict undo step 3");
+        assert_eq!(strict.undone_step_id, 3);
+        assert_eq!(strict.new_head_step_id, Some(2));
+        assert_eq!(strict.skipped_steps, 0);
+        assert_eq!(
+            fs::read_to_string(temp.path().join("app.txt")).unwrap(),
+            "mutated\n"
+        );
+
+        // smart undo (strict_step == false) skips #2 and undoes #1
+        let smart = store
+            .undo(false, false, false)
+            .expect("smart undo skipping step 2");
+        assert_eq!(smart.undone_step_id, 1);
+        assert_eq!(smart.new_head_step_id, Some(0));
+        assert_eq!(smart.skipped_steps, 1);
+        assert_eq!(
+            fs::read_to_string(temp.path().join("app.txt")).unwrap(),
+            "v0\n"
+        );
+
+        // If only read-only steps exist above #0, smart undo returns NothingToUndo
+        store
+            .run_command(
+                vec!["echo noop".to_string()],
+                true,
+                temp.path(),
+                None,
+                false,
+            )
+            .expect("readonly step 4");
+        assert!(matches!(
+            store.undo(false, false, false),
+            Err(EpochError::NothingToUndo)
+        ));
+    }
+
+    #[test]
+    fn begin_and_finish_hook_step_reuse_snapshots_when_clean_and_record_changes() {
+        let (temp, mut store) = init_workspace();
+
+        // 1. Clean workspace: begin_hook_step reuses HEAD's post_snapshot without writing a new snapshot.
+        let pre1 = store.begin_hook_step().expect("begin clean hook step");
+        assert_eq!(pre1, "snap-0-post");
+        let snapshots_dir = store.epoch_dir().join("snapshots");
+        let snap_count_before = fs::read_dir(&snapshots_dir).unwrap().count();
+        assert_eq!(snap_count_before, 1);
+
+        // Read-only hook step: finish_hook_step reuses pre_snapshot as post_snapshot.
+        let step1 = store
+            .finish_hook_step(
+                "ls -la".to_string(),
+                temp.path().to_path_buf(),
+                pre1.clone(),
+                0,
+                12,
+                "app.txt\n".to_string(),
+                false,
+                false,
+            )
+            .expect("finish readonly hook step");
+        assert_eq!(step1.id, 1);
+        assert_eq!(step1.parent_id, Some(0));
+        assert_eq!(step1.pre_snapshot, "snap-0-post");
+        assert_eq!(step1.post_snapshot, "snap-0-post");
+        assert!(step1.diff.is_empty());
+        assert!(!step1.interactive_tui);
+        assert_eq!(fs::read_dir(&snapshots_dir).unwrap().count(), 1);
+
+        // 2. Dirty workspace before hook command: begin_hook_step captures hook-pre-<next_id>-<ts>.
+        fs::write(temp.path().join("app.txt"), "dirty-before-cmd\n").unwrap();
+        let pre2 = store.begin_hook_step().expect("begin dirty hook step");
+        assert!(pre2.starts_with("hook-pre-2-"));
+        assert!(snapshots_dir.join(format!("{pre2}.json")).is_file());
+
+        // Hook command modifies another file and runs an interactive TUI.
+        fs::write(temp.path().join("edited.txt"), "created by nvim\n").unwrap();
+        let step2 = store
+            .finish_hook_step(
+                "nvim edited.txt".to_string(),
+                temp.path().to_path_buf(),
+                pre2.clone(),
+                0,
+                500,
+                String::new(),
+                false,
+                true,
+            )
+            .expect("finish mutating hook step");
+        assert_eq!(step2.id, 2);
+        assert_eq!(step2.parent_id, Some(1));
+        assert_eq!(step2.pre_snapshot, pre2);
+        assert_eq!(step2.post_snapshot, "step-2-post");
+        assert!(step2.interactive_tui);
+        assert_eq!(step2.diff.added, 1);
+        assert_eq!(step2.diff.changes[0].path, "edited.txt");
+        assert!(snapshots_dir.join("step-2-post.json").is_file());
+        assert_eq!(store.resolve_ref("HEAD").unwrap(), 2);
     }
 }

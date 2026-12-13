@@ -176,13 +176,17 @@ fn export_markdown(steps: &[Step], opts: &ExportOptions) -> String {
 
         write_diff_markdown(&mut out, &step.diff);
 
-        if !step.stdout.is_empty() {
-            out.push('\n');
-            write_output_block(&mut out, "stdout", &step.stdout, step.stdout_truncated);
-        }
-        if !step.stderr.is_empty() {
-            out.push('\n');
-            write_output_block(&mut out, "stderr", &step.stderr, step.stderr_truncated);
+        if step.interactive_tui && step.stdout.is_empty() && step.stderr.is_empty() {
+            out.push_str("\n_(interactive TUI session — output omitted)_\n");
+        } else {
+            if !step.stdout.is_empty() {
+                out.push('\n');
+                write_output_block(&mut out, "stdout", &step.stdout, step.stdout_truncated);
+            }
+            if !step.stderr.is_empty() {
+                out.push('\n');
+                write_output_block(&mut out, "stderr", &step.stderr, step.stderr_truncated);
+            }
         }
 
         out.push('\n');
@@ -307,6 +311,7 @@ mod tests {
                 diff: DiffSummary::default(),
                 tag: None,
                 note: Some("Initialized Epoch".to_string()),
+                interactive_tui: false,
             },
             Step {
                 id: 1,
@@ -347,6 +352,7 @@ mod tests {
                 },
                 tag: Some("green-build".to_string()),
                 note: None,
+                interactive_tui: false,
             },
             Step {
                 id: 2,
@@ -367,6 +373,7 @@ mod tests {
                 diff: DiffSummary::default(),
                 tag: None,
                 note: None,
+                interactive_tui: false,
             },
             Step {
                 id: 3,
@@ -398,6 +405,7 @@ mod tests {
                 },
                 tag: Some("cleanup".to_string()),
                 note: None,
+                interactive_tui: false,
             },
         ]
     }
@@ -550,5 +558,31 @@ mod tests {
             decoded_ok.iter().map(|s| s.id).collect::<Vec<_>>(),
             vec![0, 1, 3]
         );
+    }
+
+    #[test]
+    fn export_markdown_interactive_tui_renders_omitted_notice_when_empty() {
+        let mut tui_step = sample_steps().remove(1);
+        tui_step.command = Some("nvim README.md".to_string());
+        tui_step.stdout.clear();
+        tui_step.stderr.clear();
+        tui_step.interactive_tui = true;
+
+        let mut tui_with_output = sample_steps().remove(1);
+        tui_with_output.id = 4;
+        tui_with_output.command = Some("vim +q".to_string());
+        tui_with_output.stdout = "before alt screen\n".to_string();
+        tui_with_output.stderr.clear();
+        tui_with_output.interactive_tui = true;
+
+        let opts = ExportOptions {
+            format: ExportFormat::Markdown,
+            branch: "main".to_string(),
+            only_ok: false,
+        };
+
+        let md = export_steps(&[tui_step, tui_with_output], &opts).unwrap();
+        assert!(md.contains("_(interactive TUI session — output omitted)_"));
+        assert!(md.contains("**stdout:**\n\n```text\nbefore alt screen\n```"));
     }
 }

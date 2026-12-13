@@ -33,6 +33,15 @@ pub struct FileDiff {
     pub unified: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct StatCacheEntry {
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    size: u64,
+    mode: Option<u32>,
+    sha256: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct SnapshotStore {
     epoch_dir: PathBuf,
@@ -70,7 +79,7 @@ impl SnapshotStore {
         fs::create_dir_all(self.objects_dir())?;
         fs::create_dir_all(self.snapshots_dir())?;
 
-        let (files, skipped_large_files) = self.walk_workspace(true)?;
+        let (files, skipped_large_files) = self.scan_or_capture(true)?;
         let snapshot = Snapshot {
             id: snapshot_id.to_string(),
             created_at: Utc::now(),
@@ -84,7 +93,7 @@ impl SnapshotStore {
     }
 
     pub fn scan_workspace(&self) -> Result<Snapshot> {
-        let (files, skipped_large_files) = self.walk_workspace(false)?;
+        let (files, skipped_large_files) = self.scan_or_capture(false)?;
         Ok(Snapshot {
             id: "live".to_string(),
             created_at: Utc::now(),
@@ -406,7 +415,19 @@ impl SnapshotStore {
         }
     }
 
-    fn walk_workspace(
+    fn stat_cache_path(&self) -> PathBuf {
+        self.epoch_dir.join("stat_cache.json")
+    }
+
+    fn load_stat_cache(&self) -> BTreeMap<String, StatCacheEntry> {
+        let path = self.stat_cache_path();
+        let Ok(bytes) = fs::read(&path) else {
+            return BTreeMap::new();
+        };
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    fn scan_or_capture(
         &self,
         persist_blobs: bool,
     ) -> Result<(BTreeMap<String, FileEntry>, Vec<String>)> {
@@ -437,6 +458,8 @@ impl SnapshotStore {
                 true
             });
 
+        let stat_cache = self.load_stat_cache();
+        let mut next_cache = BTreeMap::new();
         let mut files = BTreeMap::new();
         let mut skipped_large_files = Vec::new();
 
@@ -487,15 +510,6 @@ impl SnapshotStore {
                     continue;
                 }
 
-                let bytes = fs::read(entry.path())?;
-                let mut hasher = Sha256::new();
-                hasher.update(&bytes);
-                let sha_hex = hex::encode(hasher.finalize());
-
-                if persist_blobs {
-                    self.write_blob_if_missing(&sha_hex, &bytes)?;
-                }
-
                 #[cfg(unix)]
                 let mode = {
                     use std::os::unix::fs::PermissionsExt;
@@ -503,6 +517,53 @@ impl SnapshotStore {
                 };
                 #[cfg(not(unix))]
                 let mode = None;
+
+                let mtime = mtime_parts(&meta);
+                let cache_hit = mtime.and_then(|(mtime_secs, mtime_nanos)| {
+                    stat_cache.get(&rel).and_then(|cached| {
+                        if cached.mtime_secs == mtime_secs
+                            && cached.mtime_nanos == mtime_nanos
+                            && cached.size == size
+                            && cached.mode == mode
+                            && self
+                                .blob_path(&cached.sha256)
+                                .is_ok_and(|blob| blob.is_file())
+                        {
+                            Some(cached.sha256.clone())
+                        } else {
+                            None
+                        }
+                    })
+                });
+
+                let sha_hex = match cache_hit {
+                    Some(sha) => sha,
+                    None => {
+                        let bytes = fs::read(entry.path())?;
+                        let mut hasher = Sha256::new();
+                        hasher.update(&bytes);
+                        let sha = hex::encode(hasher.finalize());
+                        if persist_blobs {
+                            self.write_blob_if_missing(&sha, &bytes)?;
+                        }
+                        sha
+                    }
+                };
+
+                if persist_blobs {
+                    if let Some((mtime_secs, mtime_nanos)) = mtime {
+                        next_cache.insert(
+                            rel.clone(),
+                            StatCacheEntry {
+                                mtime_secs,
+                                mtime_nanos,
+                                size,
+                                mode,
+                                sha256: sha_hex.clone(),
+                            },
+                        );
+                    }
+                }
 
                 files.insert(
                     rel,
@@ -514,6 +575,11 @@ impl SnapshotStore {
                     },
                 );
             }
+        }
+
+        if persist_blobs {
+            let cache_json = serde_json::to_vec(&next_cache)?;
+            atomic_write_file(&self.stat_cache_path(), &cache_json, None)?;
         }
 
         skipped_large_files.sort();
@@ -580,6 +646,23 @@ fn validate_snapshot_id(id: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+fn mtime_parts(meta: &fs::Metadata) -> Option<(i64, u32)> {
+    let modified = meta.modified().ok()?;
+    match modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(dur) => Some((dur.as_secs() as i64, dur.subsec_nanos())),
+        Err(err) => {
+            let dur = err.duration();
+            let secs = dur.as_secs() as i64;
+            let nanos = dur.subsec_nanos();
+            if nanos == 0 {
+                Some((-secs, 0))
+            } else {
+                Some((-secs - 1, 1_000_000_000 - nanos))
+            }
+        }
+    }
 }
 
 fn normalize_rel_path(rel: &Path) -> String {
@@ -1086,5 +1169,133 @@ mod tests {
             fs::read_to_string(root.join("swap")).unwrap(),
             "was a file\n"
         );
+    }
+
+    #[test]
+    fn stat_cache_hits_reuse_cached_sha_without_rehashing() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let store = make_store(&temp, DEFAULT_MAX_FILE_SIZE_BYTES);
+
+        fs::write(root.join("a.txt"), b"hello world\n").unwrap();
+        fs::write(root.join("b.txt"), b"remove me later\n").unwrap();
+
+        let snap1 = store.capture("snap-1").unwrap();
+        let cache_path = store.epoch_dir().join("stat_cache.json");
+        assert!(cache_path.is_file());
+
+        let mut cache: BTreeMap<String, StatCacheEntry> =
+            serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        assert_eq!(cache.len(), 2);
+
+        // Create a distinct valid blob and point a.txt's cache entry to it while
+        // keeping mtime/size/mode identical. If stat-cache hits, scan & capture
+        // reuse the cached sha without re-reading or re-hashing a.txt.
+        let sentinel_bytes = b"sentinel-cached-blob";
+        let sentinel_sha = hex::encode(Sha256::digest(sentinel_bytes));
+        store
+            .write_blob_if_missing(&sentinel_sha, sentinel_bytes)
+            .unwrap();
+
+        cache.get_mut("a.txt").unwrap().sha256 = sentinel_sha.clone();
+        fs::write(&cache_path, serde_json::to_vec(&cache).unwrap()).unwrap();
+
+        let live = store.scan_workspace().unwrap();
+        assert_eq!(
+            live.files["a.txt"].sha256.as_deref(),
+            Some(sentinel_sha.as_str())
+        );
+        assert_eq!(live.files["b.txt"].sha256, snap1.files["b.txt"].sha256);
+
+        // Also delete b.txt and verify capture prunes it from stat_cache.json.
+        fs::remove_file(root.join("b.txt")).unwrap();
+        let snap2 = store.capture("snap-2").unwrap();
+        assert_eq!(
+            snap2.files["a.txt"].sha256.as_deref(),
+            Some(sentinel_sha.as_str())
+        );
+        assert!(!snap2.files.contains_key("b.txt"));
+
+        let cache2: BTreeMap<String, StatCacheEntry> =
+            serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        assert!(cache2.contains_key("a.txt"));
+        assert!(!cache2.contains_key("b.txt"));
+    }
+
+    #[test]
+    fn stat_cache_invalidates_on_size_mtime_mode_and_missing_blob() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let store = make_store(&temp, DEFAULT_MAX_FILE_SIZE_BYTES);
+
+        let file_path = root.join("data.txt");
+        fs::write(&file_path, b"alpha").unwrap();
+        let snap1 = store.capture("snap-1").unwrap();
+        let sha1 = snap1.files["data.txt"].sha256.clone().unwrap();
+
+        // 1. Delete blob file on disk while stat_cache.json still matches stat:
+        // must detect missing blob, re-hash, and restore the blob.
+        let (prefix, rest) = sha1.split_at(2);
+        let blob_file = store.epoch_dir().join("objects").join(prefix).join(rest);
+        assert!(blob_file.is_file());
+        fs::remove_file(&blob_file).unwrap();
+
+        let snap_recovered = store.capture("snap-recovered").unwrap();
+        assert_eq!(
+            snap_recovered.files["data.txt"].sha256.as_deref(),
+            Some(sha1.as_str())
+        );
+        assert!(blob_file.is_file());
+
+        // 2. Size change invalidates cache.
+        fs::write(&file_path, b"alpha-extended").unwrap();
+        let snap2 = store.capture("snap-2").unwrap();
+        let sha2 = snap2.files["data.txt"].sha256.clone().unwrap();
+        assert_ne!(sha2, sha1);
+
+        // 3. Same size, different content + explicit mtime change invalidates cache.
+        let old_mtime = fs::symlink_metadata(&file_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        fs::write(&file_path, b"omega-extended").unwrap();
+        let new_mtime = old_mtime + std::time::Duration::from_secs(2);
+        let f = fs::OpenOptions::new().write(true).open(&file_path).unwrap();
+        f.set_modified(new_mtime).unwrap();
+        drop(f);
+
+        let snap3 = store.capture("snap-3").unwrap();
+        let sha3 = snap3.files["data.txt"].sha256.clone().unwrap();
+        assert_ne!(sha3, sha2);
+
+        // 4. Corrupt stat_cache.json is ignored gracefully and rebuilt on capture.
+        let cache_path = store.epoch_dir().join("stat_cache.json");
+        fs::write(&cache_path, b"{not valid json!!!").unwrap();
+        let live_corrupt = store.scan_workspace().unwrap();
+        assert_eq!(
+            live_corrupt.files["data.txt"].sha256.as_deref(),
+            Some(sha3.as_str())
+        );
+
+        let snap4 = store.capture("snap-4").unwrap();
+        assert_eq!(
+            snap4.files["data.txt"].sha256.as_deref(),
+            Some(sha3.as_str())
+        );
+        let rebuilt: BTreeMap<String, StatCacheEntry> =
+            serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+        assert_eq!(rebuilt["data.txt"].sha256, sha3);
+
+        // 5. Unix mode change invalidates cache and records new mode.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&file_path, fs::Permissions::from_mode(0o755)).unwrap();
+            let snap5 = store.capture("snap-5").unwrap();
+            assert_eq!(snap5.files["data.txt"].mode, Some(0o755));
+            let cache5: BTreeMap<String, StatCacheEntry> =
+                serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+            assert_eq!(cache5["data.txt"].mode, Some(0o755));
+        }
     }
 }

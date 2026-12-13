@@ -1,6 +1,6 @@
 use crate::error::EpochError;
 use crate::redact::Redactor;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread::JoinHandle;
@@ -24,6 +24,7 @@ pub struct RunResult {
     pub stderr: String,
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
+    pub interactive_tui: bool,
 }
 
 fn quote_arg_if_needed(arg: &str) -> String {
@@ -109,6 +110,28 @@ pub fn run_command(opts: &RunOptions) -> crate::Result<RunResult> {
 
     let display_command = format_display_command(&opts.command, opts.use_shell);
 
+    if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+        let start = Instant::now();
+        let (exit_code, snap) = crate::pty::run_pty_command(
+            &opts.command,
+            opts.use_shell,
+            &opts.cwd,
+            opts.max_output_bytes,
+            opts.redact,
+        )?;
+        let duration_ms = start.elapsed().as_millis() as u64;
+        return Ok(RunResult {
+            display_command,
+            exit_code,
+            duration_ms,
+            stdout: snap.output,
+            stderr: String::new(),
+            stdout_truncated: snap.truncated,
+            stderr_truncated: false,
+            interactive_tui: snap.interactive_tui,
+        });
+    }
+
     let mut cmd = if opts.use_shell {
         let joined = opts.command.join(" ");
         #[cfg(windows)]
@@ -175,6 +198,7 @@ pub fn run_command(opts: &RunOptions) -> crate::Result<RunResult> {
         stderr,
         stdout_truncated,
         stderr_truncated,
+        interactive_tui: false,
     })
 }
 
@@ -236,6 +260,7 @@ mod tests {
         assert!(res.stderr.contains("err-line"));
         assert!(!res.stdout_truncated);
         assert!(!res.stderr_truncated);
+        assert!(!res.interactive_tui);
     }
 
     #[test]

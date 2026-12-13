@@ -1,8 +1,10 @@
 pub mod error;
 pub mod export;
 pub mod model;
+pub mod pty;
 pub mod redact;
 pub mod runner;
+pub mod shell;
 pub mod snapshot;
 pub mod store;
 pub mod tui;

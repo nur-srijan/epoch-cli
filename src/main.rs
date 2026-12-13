@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use epoch_cli::export::{export_steps, ExportFormat, ExportOptions};
 use epoch_cli::model::{DiffSummary, FileChangeKind, Step, StepKind};
+use epoch_cli::shell::{run_hook_cli, run_shell_session, HookCliAction, ShellSessionOptions};
 use epoch_cli::snapshot::FileDiff;
 use epoch_cli::{EpochStore, Result};
 
@@ -15,7 +16,7 @@ use epoch_cli::{EpochStore, Result};
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
@@ -82,6 +83,10 @@ enum Commands {
         /// Filter steps case-insensitively by command, note, tag, output, or changed path
         #[arg(long)]
         grep: Option<String>,
+
+        /// Show only steps that changed workspace files
+        #[arg(short = 'c', long)]
+        changes: bool,
     },
 
     /// Inspect a step's metadata, output, and diff
@@ -112,6 +117,10 @@ enum Commands {
     /// Restore workspace to the state before HEAD and move HEAD back
     #[command(visible_alias = "u")]
     Undo {
+        /// Undo strictly one step without skipping read-only steps
+        #[arg(long)]
+        step: bool,
+
         /// Preview changes without modifying workspace or HEAD
         #[arg(long)]
         dry_run: bool,
@@ -200,8 +209,47 @@ enum Commands {
     /// Launch the interactive terminal UI
     Ui,
 
+    /// Start an interactive Epoch-tracked shell session
+    Shell {
+        /// Prepend [epoch:<branch>] to the shell prompt
+        #[arg(long)]
+        prompt: bool,
+
+        /// Override shell executable or kind (zsh, bash, fish)
+        #[arg(long)]
+        shell: Option<String>,
+
+        /// Disable automatic secret redaction in captured shell output
+        #[arg(long)]
+        no_redact: bool,
+    },
+
     /// Prune unreferenced object blobs from .epoch/objects
     Gc,
+
+    /// Internal shell hook handler
+    #[command(name = "__hook", hide = true)]
+    Hook {
+        #[command(subcommand)]
+        action: HookSubcommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum HookSubcommand {
+    Pre {
+        #[arg(long, allow_hyphen_values = true)]
+        cmd: String,
+        #[arg(long)]
+        cwd: PathBuf,
+    },
+    Post {
+        #[arg(long, allow_hyphen_values = true)]
+        exit_code: i32,
+        #[arg(long)]
+        cwd: PathBuf,
+    },
+    Sync,
 }
 
 #[derive(Clone, Copy)]
@@ -286,7 +334,11 @@ fn main() {
     }
 }
 
-fn dispatch(command: Commands) -> Result<i32> {
+fn dispatch(command: Option<Commands>) -> Result<i32> {
+    let Some(command) = command else {
+        return run_shell_session(ShellSessionOptions::default());
+    };
+
     let cwd = std::env::current_dir()?;
     let pal = Palette::stdout();
 
@@ -430,11 +482,12 @@ fn dispatch(command: Commands) -> Result<i32> {
             all,
             limit,
             grep,
+            changes,
         } => {
             let store = EpochStore::open(&cwd)?;
             let state = store.state()?;
             let active_head = state.branches.get(&state.active_branch).copied().flatten();
-            let steps = store.log(branch.as_deref(), all, limit, grep.as_deref())?;
+            let steps = store.log(branch.as_deref(), all, limit, grep.as_deref(), changes)?;
 
             if steps.is_empty() {
                 println!("{}", pal.dim("No matching steps."));
@@ -463,11 +516,16 @@ fn dispatch(command: Commands) -> Result<i32> {
                 } else {
                     String::new()
                 };
+                let tui_str = if step.interactive_tui {
+                    format!(" {}", pal.cyan("[TUI]"))
+                } else {
+                    String::new()
+                };
                 let subject = step_subject(step);
                 let ts = pal.dim(&step.created_at.format("%Y-%m-%d %H:%M:%S").to_string());
 
                 println!(
-                    "{head_marker} {id_str} {badge} {dur}  {diff_str}  {ts}{branch_str}{tag_str}  {subject}"
+                    "{head_marker} {id_str} {badge} {dur}  {diff_str}  {ts}{branch_str}{tag_str}{tui_str}  {subject}"
                 );
             }
             Ok(0)
@@ -514,8 +572,16 @@ fn dispatch(command: Commands) -> Result<i32> {
                         println!();
                     }
                 }
-                if step.stdout.is_empty() && step.stderr.is_empty() && output && !diff {
-                    println!("\n{}", pal.dim("(no stdout/stderr output)"));
+                if step.stdout.is_empty() && step.stderr.is_empty() {
+                    if step.interactive_tui {
+                        println!(
+                            "\n{} {}",
+                            pal.cyan("[TUI]"),
+                            pal.dim("(interactive TUI session — output omitted)")
+                        );
+                    } else if output && !diff {
+                        println!("\n{}", pal.dim("(no stdout/stderr output)"));
+                    }
                 }
             }
 
@@ -551,9 +617,13 @@ fn dispatch(command: Commands) -> Result<i32> {
             Ok(0)
         }
 
-        Commands::Undo { dry_run, force } => {
+        Commands::Undo {
+            step,
+            dry_run,
+            force,
+        } => {
             let mut store = EpochStore::open(&cwd)?;
-            let outcome = store.undo(dry_run, force)?;
+            let outcome = store.undo(step, dry_run, force)?;
 
             if outcome.dry_run {
                 println!(
@@ -568,6 +638,16 @@ fn dispatch(command: Commands) -> Result<i32> {
                     pal.green("✓"),
                     pal.cyan(&format!("#{}", outcome.undone_step_id)),
                     pal.bold(&format_opt_step(outcome.new_head_step_id))
+                );
+            }
+
+            if outcome.skipped_steps > 0 {
+                println!(
+                    "  {}",
+                    pal.dim(&format!(
+                        "(skipped {} read-only step(s))",
+                        outcome.skipped_steps
+                    ))
                 );
             }
 
@@ -778,6 +858,16 @@ fn dispatch(command: Commands) -> Result<i32> {
             Ok(0)
         }
 
+        Commands::Shell {
+            prompt,
+            shell,
+            no_redact,
+        } => run_shell_session(ShellSessionOptions {
+            prompt,
+            shell,
+            no_redact,
+        }),
+
         Commands::Gc => {
             let store = EpochStore::open(&cwd)?;
             let outcome = store.gc()?;
@@ -790,6 +880,16 @@ fn dispatch(command: Commands) -> Result<i32> {
                 outcome.remaining_blobs,
                 format_bytes(outcome.remaining_bytes)
             );
+            Ok(0)
+        }
+
+        Commands::Hook { action } => {
+            let hook_action = match action {
+                HookSubcommand::Pre { cmd, cwd } => HookCliAction::Pre { cmd, cwd },
+                HookSubcommand::Post { exit_code, cwd } => HookCliAction::Post { exit_code, cwd },
+                HookSubcommand::Sync => HookCliAction::Sync,
+            };
+            run_hook_cli(hook_action)?;
             Ok(0)
         }
     }
@@ -844,14 +944,20 @@ fn print_diff_changes(diff: &DiffSummary, pal: &Palette) {
 }
 
 fn print_step_metadata(step: &Step, pal: &Palette) {
+    let tui_badge = if step.interactive_tui {
+        format!(" {}", pal.cyan("[TUI]"))
+    } else {
+        String::new()
+    };
     println!(
-        "{} {}  {} {}  {} {}",
+        "{} {}  {} {}  {} {}{}",
         pal.bold("Step:"),
         pal.cyan(&format!("#{}", step.id)),
         pal.bold("Branch:"),
         pal.cyan(&step.branch),
         pal.bold("Kind:"),
-        step.kind
+        step.kind,
+        tui_badge
     );
     if let Some(ref cmd) = step.command {
         println!("{} {}", pal.bold("Command:"), cmd);

@@ -10,6 +10,38 @@
 
 ## Install
 
+### Shell (macOS / Linux)
+
+```sh
+curl -fsSL https://github.com/nur-srijan/epoch-cli/releases/latest/download/install.sh | sh
+```
+
+Optional overrides:
+
+```sh
+EPOCH_VERSION=v0.3.0 EPOCH_INSTALL_DIR=/usr/local/bin \
+  curl -fsSL https://github.com/nur-srijan/epoch-cli/releases/latest/download/install.sh | sh
+```
+
+### PowerShell (Windows)
+
+```powershell
+irm https://github.com/nur-srijan/epoch-cli/releases/latest/download/install.ps1 | iex
+```
+
+Optional overrides: `$env:EPOCH_VERSION = "v0.3.0"`, `$env:EPOCH_INSTALL_DIR = "C:\path\to\bin"`.
+
+### Manual Download (GitHub Releases)
+
+Download the archive for your platform (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, or `x86_64-pc-windows-msvc`) and `SHA256SUMS` from [GitHub Releases](https://github.com/nur-srijan/epoch-cli/releases), verify the checksum, and extract `epoch` onto your `PATH`:
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS   # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
+tar -xzf epoch-*.tar.gz
+```
+
+### From Source
+
 ```bash
 cargo install --path .
 ```
@@ -72,6 +104,15 @@ epoch ui
 - **Safety checkpoints:** `undo`, `rewind`, and `checkout` automatically save unrecorded workspace edits as a `SafetyCheckpoint` step before modifying files (unless `--force` or `--dry-run` is passed).
 - **Ignores & Redaction:** Respects `.gitignore`, `.git/info/exclude`, `.epochignore`, and built-in excludes (`.epoch`, `.git`, `target`, `node_modules`, `.venv`, `__pycache__`, `.DS_Store`). Secret patterns and sensitive env values are redacted from captured output by default (`--no-redact` disables).
 - **Colors:** ANSI colors are enabled when stdout/stderr is a TTY and `NO_COLOR` is unset.
+
+## Releasing
+
+Tag a release matching `Cargo.toml`'s version and push the tag; `.github/workflows/release.yml` builds prebuilt archives for Linux, macOS (`aarch64` & `x86_64`), and Windows, attaches `install.sh`, `install.ps1`, and `SHA256SUMS`, and creates a GitHub Release:
+
+```bash
+git tag v0.3.0
+git push origin v0.3.0
+```
 
 ## License
 

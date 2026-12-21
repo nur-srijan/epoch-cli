@@ -1,4 +1,4 @@
-# Epoch
+# Epoch (`epoch`)
 
 > Command-scoped workspace time-travel, instant undo, and ephemeral branching.
 
@@ -17,7 +17,7 @@ cargo install --path .
 ## Quick Start
 
 ```bash
-# Start an interactive Epoch-tracked shell session (auto-initializes .epoch/ if needed)
+# Start an interactive Epoch-tracked shell session (auto-initializes .epoch/)
 epoch
 epoch shell --prompt
 

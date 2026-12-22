@@ -1,4 +1,5 @@
 name: CI
+
 permissions:
   contents: read
 
@@ -21,18 +22,28 @@ on:
       - ".cursorrules"
 
 jobs:
-  all-features-build:
+  check:
+    name: Format, Clippy, Test & Scripts
     runs-on: ubuntu-latest
-    if: always()
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: actions-rs/toolchain@v1
+        uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: stable
-          profile: minimal
-          override: true
+          components: rustfmt, clippy
 
-      - name: Build and test with all features
-        run: cargo test --all-features --verbose
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Run tests
+        run: cargo test --all-features
+
+      - name: Validate shell installer syntax
+        run: sh -n install.sh

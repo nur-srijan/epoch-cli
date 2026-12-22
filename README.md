@@ -33,7 +33,7 @@ Optional overrides: `$env:EPOCH_VERSION = "v0.3.0"`, `$env:EPOCH_INSTALL_DIR = "
 
 ### Manual Download (GitHub Releases)
 
-Download the archive for your platform (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, or `x86_64-pc-windows-msvc`) and `SHA256SUMS` from [GitHub Releases](https://github.com/nur-srijan/epoch-cli/releases), verify the checksum, and extract `epoch` onto your `PATH`:
+Download the archive for your platform (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, or `x86_64-pc-windows-msvc`) and `SHA256SUMS` from [GitHub Releases](https://github.com/nur-srijan/epoch-cli/releases), verify the checksum, and extract `epoch` onto your `PATH`:
 
 ```sh
 sha256sum -c --ignore-missing SHA256SUMS   # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
@@ -107,7 +107,7 @@ epoch ui
 
 ## Releasing
 
-Tag a release matching `Cargo.toml`'s version and push the tag; `.github/workflows/release.yml` builds prebuilt archives for Linux, macOS (`aarch64` & `x86_64`), and Windows, attaches `install.sh`, `install.ps1`, and `SHA256SUMS`, and creates a GitHub Release:
+Tag a release matching `Cargo.toml`'s version and push the tag; `.github/workflows/release.yml` builds prebuilt archives for Linux (`x86_64` & `aarch64`), macOS (`aarch64` & `x86_64`), and Windows, attaches `install.sh`, `install.ps1`, and `SHA256SUMS`, and creates a GitHub Release:
 
 ```bash
 git tag v0.3.0

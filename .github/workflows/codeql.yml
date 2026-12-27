@@ -1,14 +1,11 @@
-# For most projects, this workflow file will not need changing; you simply need
-# to commit it to your repository.
-#
-# This workflow has been tailored for the TimeLoop-Terminal Rust repository.
+# CodeQL security analysis for the epoch-cli Rust repository.
 
 name: "CodeQL Advanced"
 
 on:
   push:
     branches: [ "main" ]
-    path-ignore:
+    paths-ignore:
       - ".github/workflows/release.yml"
       - "docs/**"
       - "*.md"
@@ -16,7 +13,7 @@ on:
       - ".cursorrules"
   pull_request:
     branches: [ "main" ]
-    path-ignore:
+    paths-ignore:
       - ".github/workflows/release.yml"
       - "docs/**"
       - "*.md"
@@ -37,9 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - language: rust
-            build-mode: autobuild
+        language: [ rust ]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -47,10 +42,10 @@ jobs:
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v3
         with:
-          languages: rust
+          languages: ${{ matrix.language }}
           build-mode: none
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v3
         with:
-          category: "/language:rust"
+          category: "/language:${{ matrix.language }}"

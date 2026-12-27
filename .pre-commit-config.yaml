@@ -3,17 +3,26 @@ repos:
     hooks:
       - id: fmt
         name: fmt
-        description: Format files with cargo fmt.
+        description: Verify Rust formatting with cargo fmt --check.
         entry: cargo fmt
         language: system
+        args: ["--check"]
         types: [rust]
         pass_filenames: false
 
       - id: clippy
         name: clippy
-        description: Lint rust sources
+        description: Lint Rust sources with cargo clippy (all targets/features, warnings as errors).
         entry: cargo clippy
         language: system
-        args: ["--all-features"]
+        args: ["--all-targets", "--all-features", "--", "-D", "warnings"]
         pass_filenames: false
         types: [rust]
+
+      - id: check-install-sh
+        name: check-install-sh
+        description: Validate install.sh POSIX shell syntax.
+        entry: sh -n install.sh
+        language: system
+        files: ^install\.sh$
+        pass_filenames: false
